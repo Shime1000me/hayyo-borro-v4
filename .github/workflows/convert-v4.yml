@@ -1,0 +1,185 @@
+name: Convert v4 Whisper Tiny Sidaama to INT8 ONNX (Gather fixed + merged)
+
+on:
+  workflow_dispatch:
+
+env:
+  SOURCE_MODEL: waxal-benchmarking/whisper-tiny-waxal-sid
+  TARGET_REPO: Shime1000me/hayyo-borro-onnx-v4
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install packages
+        run: |
+          pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "optimum[onnxruntime]==1.21.3" "onnxruntime==1.22.0" onnx huggingface_hub transformers tokenizers
+
+      - name: Export Whisper Tiny with-past + patched tokenizer.json
+        run: |
+          cat > export_v4.py <<'EOF'
+          import json, pathlib, shutil, subprocess
+          from huggingface_hub import snapshot_download
+          from transformers import AutoTokenizer
+
+          SOURCE = "waxal-benchmarking/whisper-tiny-waxal-sid"
+          OUT = pathlib.Path("sidaama_whisper_onnx")
+          OUT.mkdir(exist_ok=True)
+
+          print("Exporting Whisper Tiny with-past...")
+          subprocess.run([
+              "optimum-cli", "export", "onnx",
+              "--model", SOURCE,
+              "--task", "automatic-speech-recognition-with-past",
+              str(OUT)
+          ], check=True)
+
+          # Keep unmerged decoder files for separate quantization (no If subgraphs)
+          print("ONNX files:", [f.name for f in OUT.glob("*.onnx")])
+
+          # ---- Patch tokenizer_config.json extra_special_tokens list -> dict ----
+          local_dir = snapshot_download(repo_id=SOURCE)
+          patched = pathlib.Path("patched_tokenizer")
+          patched.mkdir(exist_ok=True)
+
+          for fname in [
+              "vocab.json", "merges.txt", "special_tokens_map.json",
+              "tokenizer_config.json", "tokenizer.json", "added_tokens.json"
+          ]:
+              src_file = pathlib.Path(local_dir) / fname
+              if src_file.exists():
+                  shutil.copy(src_file, patched / fname)
+
+          cfg_path = patched / "tokenizer_config.json"
+          if cfg_path.exists():
+              cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+              extra = cfg.get("extra_special_tokens")
+              if isinstance(extra, list):
+                  cfg["extra_special_tokens"] = {
+                      f"extra_special_token_{i}": tok for i, tok in enumerate(extra)
+                  }
+                  cfg_path.write_text(
+                      json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
+                  )
+                  print("Patched extra_special_tokens: list -> dict")
+
+          print("Saving fast tokenizer.json...")
+          tok = AutoTokenizer.from_pretrained(patched, use_fast=True)
+          tok.save_pretrained(OUT)
+          print("Tokenizer saved.")
+          EOF
+          python export_v4.py
+
+      - name: Quantize encoder + separate decoders (MatMul QInt8, Gather QUInt8) + merge
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          cat > build_v4_q8.py <<'EOF'
+          import os, pathlib, shutil
+          from onnxruntime.quantization import quantize_dynamic, QuantType
+          from huggingface_hub import HfApi
+
+          src = pathlib.Path("sidaama_whisper_onnx")
+          dst = pathlib.Path("sidaama_whisper_int8")
+          dst.mkdir(exist_ok=True)
+
+          # Copy all non-onnx files (configs, tokenizer.json, preprocessor, etc.)
+          for f in src.iterdir():
+              if f.is_file() and f.suffix != ".onnx":
+                  shutil.copy(f, dst)
+
+          def quantize_model(inp: pathlib.Path, outp: pathlib.Path):
+              tmp = outp.with_suffix(".tmp.onnx")
+              print(f"Quantizing MatMul (QInt8): {inp.name}")
+              quantize_dynamic(
+                  model_input=str(inp),
+                  model_output=str(tmp),
+                  op_types_to_quantize=["MatMul"],
+                  per_channel=False,
+                  weight_type=QuantType.QInt8
+              )
+              print(f"Quantizing Gather (QUInt8): {inp.name}")
+              quantize_dynamic(
+                  model_input=str(tmp),
+                  model_output=str(outp),
+                  op_types_to_quantize=["Gather"],
+                  per_channel=False,
+                  weight_type=QuantType.QUInt8
+              )
+              if tmp.exists():
+                  tmp.unlink()
+              print(f"  -> {outp.name}: {outp.stat().st_size / 1e6:.1f} MB")
+
+          # Encoder
+          enc_src = src / "encoder_model.onnx"
+          enc_dst = dst / "encoder_model_quantized.onnx"
+          if enc_src.exists():
+              quantize_model(enc_src, enc_dst)
+
+          # Separate decoders (no If subgraphs -> Gather quantizes properly)
+          dec_src = src / "decoder_model.onnx"
+          dec_dst = dst / "decoder_model_quantized.onnx"
+          dec_past_src = src / "decoder_with_past_model.onnx"
+          dec_past_dst = dst / "decoder_with_past_model_quantized.onnx"
+
+          if dec_src.exists():
+              quantize_model(dec_src, dec_dst)
+          if dec_past_src.exists():
+              quantize_model(dec_past_src, dec_past_dst)
+
+          # Merge quantized decoders into decoder_model_merged_quantized.onnx
+          merged_dst = dst / "decoder_model_merged_quantized.onnx"
+          if dec_dst.exists() and dec_past_dst.exists():
+              try:
+                  import inspect
+                  from optimum.exporters.onnx.utils import merge_decoders
+                  print("merge_decoders signature:", inspect.signature(merge_decoders))
+                  merge_decoders(
+                      str(dec_dst),
+                      str(dec_past_dst),
+                      str(merged_dst)
+                  )
+                  print(f"Merged decoder: {merged_dst.stat().st_size / 1e6:.1f} MB")
+                  # Remove unmerged quantized decoders to save space / avoid confusion
+                  dec_dst.unlink()
+                  dec_past_dst.unlink()
+              except Exception as e:
+                  print("Merge failed:", e)
+                  print("Keeping unmerged quantized decoders as fallback.")
+                  if not merged_dst.exists() and (src / "decoder_model_merged.onnx").exists():
+                      # fallback: quantize merged directly (may be larger)
+                      pass
+
+          total = sum(p.stat().st_size for p in dst.glob("*.onnx"))
+          print(f"TOTAL ONNX SIZE: {total / 1e6:.1f} MB")
+
+          (dst / "README.md").write_text(
+              "v4 INT8 ONNX of waxal-benchmarking/whisper-tiny-waxal-sid "
+              "(monolingual Sidama Whisper Tiny, CC-BY-4.0). "
+              "MatMul QInt8 + Gather embeddings QUInt8. Consent-based, non-covert only.\n",
+              encoding="utf-8"
+          )
+
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          repo = os.environ["TARGET_REPO"]
+          api.create_repo(repo_id=repo, exist_ok=True)
+
+          # Clean old .onnx in target repo
+          try:
+              for fn in api.list_repo_files(repo_id=repo):
+                  if fn.endswith(".onnx"):
+                      print("Deleting old repo file:", fn)
+                      api.delete_file(path_in_repo=fn, repo_id=repo)
+          except Exception as e:
+              print("Delete warning:", e)
+
+          api.upload_folder(repo_id=repo, folder_path=str(dst), path_in_repo=".")
+          print("Uploaded to https://huggingface.co/" + repo)
+          EOF
+          python build_v4_q8.py
