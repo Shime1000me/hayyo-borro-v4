@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>Hayyo Borro V4</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: var(--tg-theme-bg-color, #ffffff);
+      --text: var(--tg-theme-text-color, #000000);
+      --hint: var(--tg-theme-hint-color, #999999);
+      --btn: var(--tg-theme-button-color, #2481cc);
+      --btn-text: var(--tg-theme-button-text-color, #ffffff);
+      --card: var(--tg-theme-secondary-bg-color, #f2f2f2);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 12px; font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+      background: var(--bg); color: var(--text); display: flex; flex-direction: column;
+      height: 100dvh; max-height: 100dvh; overflow: hidden;
+    }
+    h2 { margin: 0 0 8px; text-align: center; font-size: 20px; }
+    #recBtn {
+      width: 100%; padding: 16px; font-size: 18px; font-weight: 700;
+      border-radius: 14px; border: none; background: var(--btn); color: var(--btn-text);
+    }
+    #recBtn:disabled { opacity: .45; }
+    #recBtn.recording { background: #e53935; color: #fff; animation: pulse 1s infinite; }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .65; } }
+    #timer { text-align: center; font-size: 14px; color: var(--hint); margin: 6px 0 0; min-height: 18px; }
+    textarea {
+      width: 100%; flex: 1 1 0; min-height: 0; margin-top: 10px; padding: 12px; font-size: 16px;
+      border-radius: 12px; border: 1px solid #ccc; background: var(--card); color: var(--text);
+      resize: none; display: none; font-family: inherit;
+    }
+    #copyBtn {
+      width: 100%; padding: 14px; font-size: 16px; font-weight: 700; border-radius: 12px;
+      border: none; background: #2e7d32; color: #fff; margin-top: 8px; display: none;
+    }
+    #status { text-align: center; font-size: 12px; color: var(--hint); margin-top: 6px; word-break: break-word; }
+    .note { text-align: center; font-size: 11px; color: var(--hint); margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <h2>🎤 Hayyo Borro V4</h2>
+  <button id="recBtn" disabled>● REC (max 60s)</button>
+  <div id="timer"></div>
+  <textarea id="result" placeholder="Draft transcript (editable)…"></textarea>
+  <button id="copyBtn">📋 Copy Text</button>
+  <div id="status">Loading model…</div>
+  <div class="note">Draft transcript, may contain mistakes. Audio stays on your device. CC-BY-4.0 WAXAL Whisper Tiny Sidaama. Consent-based, non-covert use only.</div>
+  <script src="app.js?v=4"></script>
+</body>
+</html>
