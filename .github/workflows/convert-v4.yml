@@ -19,7 +19,7 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install "optimum[onnxruntime]==1.21.3" "onnxruntime==1.22.0" onnx huggingface_hub transformers tokenizers
+          pip install "optimum-onnx[onnxruntime]" "onnxruntime==1.22.0" onnx onnxscript huggingface_hub transformers tokenizers
 
       - name: Export Whisper Tiny with-past + patched tokenizer.json
         run: |
@@ -40,7 +40,6 @@ jobs:
               str(OUT)
           ], check=True)
 
-          # Keep unmerged decoder files for separate quantization (no If subgraphs)
           print("ONNX files:", [f.name for f in OUT.glob("*.onnx")])
 
           # ---- Patch tokenizer_config.json extra_special_tokens list -> dict ----
@@ -72,7 +71,14 @@ jobs:
           print("Saving fast tokenizer.json...")
           tok = AutoTokenizer.from_pretrained(patched, use_fast=True)
           tok.save_pretrained(OUT)
-          print("Tokenizer saved.")
+
+          # Ensure all tokenizer-related files are present in OUT
+          for fname in ["vocab.json", "merges.txt", "special_tokens_map.json", "added_tokens.json"]:
+              src_file = patched / fname
+              if src_file.exists():
+                  shutil.copy(src_file, OUT / fname)
+
+          print("Tokenizer files ready.")
           EOF
           python export_v4.py
 
@@ -82,14 +88,20 @@ jobs:
         run: |
           cat > build_v4_q8.py <<'EOF'
           import os, pathlib, shutil
+          import onnx
           from onnxruntime.quantization import quantize_dynamic, QuantType
           from huggingface_hub import HfApi
+
+          # Import merge_decoders from correct location
+          try:
+              from optimum.onnx import merge_decoders
+          except ImportError:
+              from optimum.onnx.graph_transformations import merge_decoders
 
           src = pathlib.Path("sidaama_whisper_onnx")
           dst = pathlib.Path("sidaama_whisper_int8")
           dst.mkdir(exist_ok=True)
 
-          # Copy all non-onnx files (configs, tokenizer.json, preprocessor, etc.)
           for f in src.iterdir():
               if f.is_file() and f.suffix != ".onnx":
                   shutil.copy(f, dst)
@@ -122,7 +134,7 @@ jobs:
           if enc_src.exists():
               quantize_model(enc_src, enc_dst)
 
-          # Separate decoders (no If subgraphs -> Gather quantizes properly)
+          # Separate decoders
           dec_src = src / "decoder_model.onnx"
           dec_dst = dst / "decoder_model_quantized.onnx"
           dec_past_src = src / "decoder_with_past_model.onnx"
@@ -133,28 +145,27 @@ jobs:
           if dec_past_src.exists():
               quantize_model(dec_past_src, dec_past_dst)
 
-          # Merge quantized decoders into decoder_model_merged_quantized.onnx
+          # Merge quantized decoders
           merged_dst = dst / "decoder_model_merged_quantized.onnx"
           if dec_dst.exists() and dec_past_dst.exists():
               try:
-                  import inspect
-                  from optimum.exporters.onnx.utils import merge_decoders
-                  print("merge_decoders signature:", inspect.signature(merge_decoders))
-                  merge_decoders(
-                      str(dec_dst),
-                      str(dec_past_dst),
-                      str(merged_dst)
-                  )
+                  print("Merging quantized decoders...")
+                  try:
+                      merge_decoders(
+                          str(dec_dst),
+                          str(dec_past_dst),
+                          save_path=str(merged_dst),
+                          strict=False
+                      )
+                  except TypeError:
+                      merged = merge_decoders(str(dec_dst), str(dec_past_dst), strict=False)
+                      onnx.save(merged, str(merged_dst))
                   print(f"Merged decoder: {merged_dst.stat().st_size / 1e6:.1f} MB")
-                  # Remove unmerged quantized decoders to save space / avoid confusion
                   dec_dst.unlink()
                   dec_past_dst.unlink()
               except Exception as e:
                   print("Merge failed:", e)
                   print("Keeping unmerged quantized decoders as fallback.")
-                  if not merged_dst.exists() and (src / "decoder_model_merged.onnx").exists():
-                      # fallback: quantize merged directly (may be larger)
-                      pass
 
           total = sum(p.stat().st_size for p in dst.glob("*.onnx"))
           print(f"TOTAL ONNX SIZE: {total / 1e6:.1f} MB")
@@ -170,7 +181,6 @@ jobs:
           repo = os.environ["TARGET_REPO"]
           api.create_repo(repo_id=repo, exist_ok=True)
 
-          # Clean old .onnx in target repo
           try:
               for fn in api.list_repo_files(repo_id=repo):
                   if fn.endswith(".onnx"):
